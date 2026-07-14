@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The 500 That Told Me Nothing — Until I Self-Hosted SigNoz</title>
+<meta name="description" content="Self-hosting SigNoz on Windows, instrumenting a TanStack Start app with OpenTelemetry, and the two pitfalls nobody warned me about — including a framework bug my own error handling could never see.">
+<meta name="author" content="devtofunmi">
+<meta property="og:type" content="article">
+<meta property="og:title" content="The 500 That Told Me Nothing — Until I Self-Hosted SigNoz">
+<meta property="og:description" content="An opaque 500, a self-hosted observability stack, and what distributed tracing sees that your try/catch never will.">
+<meta property="og:image" content="/blog/blog-assets/03-slow-trace-waterfall.png">
+<style>
+body{font-family:Georgia,'Times New Roman',serif;background:#fff;color:#1a1a1a;margin:0}
+main{max-width:740px;margin:0 auto;padding:48px 20px 80px;line-height:1.7;font-size:18px}
+h1{font-size:34px;line-height:1.25;margin-bottom:0.3em}
+h2{margin-top:2.2em}
+.byline{color:#666;font-size:15px;font-family:system-ui,sans-serif;border-bottom:1px solid #eee;padding-bottom:20px;margin-bottom:28px}
+.byline a{color:#0b62d6}
+img{max-width:100%;border:1px solid #ddd;border-radius:8px}
+pre{background:#f5f5f5;padding:14px;border-radius:8px;overflow-x:auto;font-size:14px}
+code{background:#f5f5f5;padding:1px 5px;border-radius:4px;font-size:0.85em}
+pre code{padding:0;background:none}
+table{border-collapse:collapse;font-size:16px}
+td,th{border:1px solid #ddd;padding:8px 12px;text-align:left}
+footer{margin-top:60px;padding-top:20px;border-top:1px solid #eee;color:#666;font-size:15px;font-family:system-ui,sans-serif}
+footer a{color:#0b62d6}
+</style>
+</head>
+<body>
+<main>
+<h1>The 500 That Told Me Nothing — Until I Self-Hosted SigNoz</h1>
+<p class="byline">by <a href="https://github.com/devtofunmi"><strong>devtofunmi</strong></a> · July 2026 · demo code on <a href="https://github.com/devtofunmi/otel-playground">GitHub</a></p>
+<p>A few days ago, a route in one of my side projects started returning this:</p>
+<pre><code class="language-json">{&quot;status&quot;:500,&quot;unhandled&quot;:true,&quot;message&quot;:&quot;HTTPError&quot;}
+</code></pre>
+<p>That&#39;s it. That&#39;s the whole error. No stack trace in the response, nothing useful in the handler — my own <code>try/catch</code> never even fired. The browser got a 500, my code swore it did nothing wrong, and I spent longer than I&#39;d like to admit staring at both.</p>
+<p><img src="/blog/blog-assets/06-bug-browser-response.png" alt="The opaque 500 response in the browser"></p>
+<p>I eventually found the cause (more on that later — it&#39;s a genuinely sneaky one), but the experience left a mark: <strong>if an error can happen outside my own code, <code>console.log</code> will never be enough.</strong> So I decided to properly try distributed tracing. SigNoz is an open-source, OpenTelemetry-native observability platform you can self-host for free, so I built a tiny reproduction app, instrumented it, and pointed it at a local SigNoz.</p>
+<p>This post is what actually happened — including the parts where things didn&#39;t work, because those turned out to be the most instructive bits.</p>
+<h2>The setup</h2>
+<ul>
+<li>Windows 11, Docker Desktop (WSL2 backend)</li>
+<li>A minimal <a href="https://tanstack.com/start">TanStack Start</a> app (React + file-based routing with server routes), Node 24</li>
+<li>SigNoz v0.99.0, self-hosted with Docker Compose</li>
+</ul>
+<p>The demo app has four routes, each designed to produce a different kind of telemetry:</p>
+<ul>
+<li><code>/slow</code> — a deliberately multi-step request: two fake I/O waits wrapped in manual spans, plus a real outbound call to the GitHub API</li>
+<li><code>/bug</code> — a faithful reproduction of my opaque 500</li>
+<li><code>/fixed</code> — the same logic as <code>/bug</code>, done correctly</li>
+<li><code>/crash</code> — a failure that is <em>properly</em> instrumented (this distinction matters, stay tuned)</li>
+</ul>
+<h2>Self-hosting SigNoz (the Windows detour)</h2>
+<p>SigNoz&#39;s current docs push a new installer called Foundry — which plainly states that <strong>Windows is not officially supported</strong>. The older Docker Compose files still ship in the repo though, and the last compose-based release is the <em>current</em> release, so on Windows this works fine:</p>
+<pre><code class="language-bash">git clone --depth 1 --filter=blob:none --sparse https://github.com/SigNoz/signoz.git
+cd signoz
+git sparse-checkout set deploy
+git checkout v0.99.0
+cd deploy/docker
+docker compose up -d
+</code></pre>
+<p>First run pulls a few gigabytes (ClickHouse, ZooKeeper, the SigNoz server, and the OTel collector), then the stack boots in order: ClickHouse → schema migrator → SigNoz server → collector. A few minutes later the UI is up at <code>http://localhost:8080</code>.</p>
+<p>One honest note from the logs: the server warns loudly if <code>SIGNOZ_JWT_SECRET</code> isn&#39;t set. Fine for a laptop demo, but set it if you deploy this anywhere real.</p>
+<h3>Pitfall #1: the OTLP ports are dead until you create an account</h3>
+<p>This one cost me actual debugging time, so I&#39;m writing it down for the next person.</p>
+<p>After the stack came up, the collector logged <code>Everything is ready. Begin running and processing data.</code> — and yet nothing could connect to the OTLP endpoints on ports 4317/4318. Connection refused, even container-to-container. The ports were mapped, the config said <code>0.0.0.0:4318</code>, the collector claimed to be alive.</p>
+<p>The answer was in the <em>SigNoz server&#39;s</em> logs, not the collector&#39;s:</p>
+<pre><code>Failed to find or create agent ... cannot create agent without orgId
+</code></pre>
+<p>SigNoz&#39;s collector runs in <strong>managed mode</strong>: it fetches its live configuration from the SigNoz server over OpAMP, and it won&#39;t start its receivers until it registers. Registration requires an organization to exist — and the organization is only created <strong>when you set up the first admin account in the UI.</strong></p>
+<p>So the fix for &quot;my OTLP ports won&#39;t open&quot; was: open <code>localhost:8080</code>, create the login. Thirty seconds later the collector registered and ports 4317/4318 came alive. Every span my app had sent before that moment was silently dropped.</p>
+<h2>Instrumenting a TanStack Start app</h2>
+<p>The Node OpenTelemetry SDK gets preloaded into the dev server via <code>NODE_OPTIONS</code>. The whole setup is one file:</p>
+<pre><code class="language-js">// instrumentation.mjs
+import { NodeSDK } from &#39;@opentelemetry/sdk-node&#39;
+import { OTLPTraceExporter } from &#39;@opentelemetry/exporter-trace-otlp-http&#39;
+import { getNodeAutoInstrumentations } from &#39;@opentelemetry/auto-instrumentations-node&#39;
+
+const NOISY_PATHS = [/^\/@/, /node_modules/, /\.vite/, /favicon/, /\.css/, /\.js\b/]
+
+const sdk = new NodeSDK({
+  serviceName: &#39;otel-playground&#39;,
+  traceExporter: new OTLPTraceExporter({ url: &#39;http://localhost:4318/v1/traces&#39; }),
+  instrumentations: [
+    getNodeAutoInstrumentations({
+      &#39;@opentelemetry/instrumentation-fs&#39;: { enabled: false },
+      &#39;@opentelemetry/instrumentation-http&#39;: {
+        ignoreIncomingRequestHook: (request) =&gt;
+          NOISY_PATHS.some((pattern) =&gt; pattern.test(request.url ?? &#39;&#39;)),
+      },
+    }),
+  ],
+})
+
+sdk.start()
+</code></pre>
+<pre><code class="language-json">// package.json
+&quot;dev&quot;: &quot;cross-env NODE_OPTIONS=--import=./instrumentation.mjs vite dev --port 3001&quot;
+</code></pre>
+<p>Two practical notes:</p>
+<ul>
+<li>The <code>ignoreIncomingRequestHook</code> matters in dev. Vite serves a storm of module and asset requests; without the filter, your traces drown in <code>/@vite/client</code> noise.</li>
+<li>Custom spans are just a few lines inside a server function:</li>
+</ul>
+<pre><code class="language-ts">const tracer = trace.getTracer(&#39;otel-playground&#39;)
+
+await tracer.startActiveSpan(&#39;query-database&#39;, async (span) =&gt; {
+  await simulateDbCall()
+  span.end()
+})
+</code></pre>
+<p>That&#39;s the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.</p>
+<h2>First payoff: SigNoz knew my error rate before I told it anything</h2>
+<p>A few minutes of clicking around the demo app, and the Services page already had opinions:</p>
+<p><img src="/blog/blog-assets/01-services-overview.png" alt="Services overview with error rate"></p>
+<p>P99 latency, throughput, and an <strong>error rate</strong> — computed entirely from auto-instrumented spans. I never wrote a line of error-handling or metrics code. The 500s from <code>/bug</code> were just <em>there</em>, as a percentage, on a chart.</p>
+<p><img src="/blog/blog-assets/02-service-detail.png" alt="Service detail charts"></p>
+<p>The service detail page also has a Key Operations table that ranks every span by latency — including my hand-written <code>query-database</code> and <code>load-user-session</code> spans, sitting alongside the auto-captured HTTP and TLS spans, with P50/P95/P99 for each. Zero dashboard configuration.</p>
+<h2>Second payoff: the trace waterfall</h2>
+<p>Opening a single <code>/slow</code> request shows the anatomy of the whole 3.56 seconds:</p>
+<p><img src="/blog/blog-assets/03-slow-trace-waterfall.png" alt="Trace waterfall for the slow route"></p>
+<p>The GET request contains <code>load-user-session</code> (120ms), then <code>query-database</code> (340ms), then the TCP + TLS handshake and the outbound GitHub API call. Every &quot;why is this page slow?&quot; conversation I&#39;ve ever had would have been shorter with this view.</p>
+<p>A detail I didn&#39;t expect: each trace contained <strong>two</strong> GET server spans. Vite&#39;s dev mode runs application code in a worker process behind a small internal proxy — and OpenTelemetry&#39;s context propagation stitched the proxy process and the worker process into a single coherent trace, automatically, across process boundaries. That&#39;s the machinery working exactly as designed, visible on a laptop.</p>
+<h2>The bug, revisited — and pitfall #2</h2>
+<p>So what <em>was</em> my opaque 500? In TanStack Start, this innocent-looking handler is broken:</p>
+<pre><code class="language-ts">GET: async ({ request }) =&gt; {
+  setCookie(&#39;demo_session&#39;, crypto.randomUUID(), { httpOnly: true, path: &#39;/&#39; })
+  return Response.redirect(new URL(&#39;/&#39;, new URL(request.url).origin), 302)
+}
+</code></pre>
+<p><code>Response.redirect()</code> returns a Response whose headers are <strong>immutable</strong> — that&#39;s the Fetch spec, not a framework quirk. The framework then tries to append the <code>Set-Cookie</code> header to the returned response <em>after the handler has returned</em>. Appending to immutable headers throws <code>TypeError: immutable</code>, the framework converts it to a generic 500, and your <code>try/catch</code> never sees a thing, because the explosion happens outside your code. (The fix: build the redirect by hand with <code>new Response(null, { status: 302, headers: { location } })</code>.)</p>
+<p>Here&#39;s the part that taught me something about observability. In SigNoz, the <code>/bug</code> requests show up as <strong>error spans</strong> — they&#39;re why the error rate chart works. But the <strong>Exceptions tab stayed empty</strong>. Why? Because nothing ever called <code>recordException</code>. The framework swallowed the <code>TypeError</code> and returned a 500; the span was marked as an error by its status code, but no exception <em>event</em> was ever attached to it.</p>
+<p><strong>Status-code errors and recorded exceptions are different signals.</strong> If your code never sees the error, neither does your exception tracking — only the trace does.</p>
+<p>To prove the contrast, I added <code>/crash</code>, a failure that is instrumented the way failures should be:</p>
+<pre><code class="language-ts">try {
+  throw new TypeError(&quot;Cannot read properties of undefined (reading &#39;amount&#39;)&quot;)
+} catch (error) {
+  span.recordException(error)
+  span.setStatus({ code: SpanStatusCode.ERROR, message: error.message })
+  return new Response(JSON.stringify({ error: &#39;payment processing failed&#39; }), { status: 500 })
+}
+</code></pre>
+<p>The trace view shows it as a red, failed span:</p>
+<p><img src="/blog/blog-assets/04-crash-trace.png" alt="Crash trace with error span"></p>
+<p>And <em>this</em> one shows up in the Exceptions tab, grouped by type, with a count and timeline:</p>
+<p><img src="/blog/blog-assets/05-exceptions.png" alt="Exceptions tab showing the recorded TypeError"></p>
+<p>Same status code as <code>/bug</code>. Completely different visibility. That contrast — an invisible failure next to an instrumented one, in the same service, on the same screen — is the clearest argument for tracing I&#39;ve come across.</p>
+<h2>The feature I like most</h2>
+<p>After a few hours of poking at dashboards, alerts, logs, and explorers, the feature I keep coming back to is the <strong>trace detail view</strong> — the flamegraph plus span waterfall.</p>
+<p>Everything else in SigNoz is aggregate: charts, percentiles, rates. All useful, all things other tools also do. But the trace view answers the question aggregates can&#39;t: <em>what happened to this one request?</em> It turned my invisible framework bug into a red span with a timestamp and a duration. It showed me my dev server was secretly two processes. It put my hand-written spans, the framework&#39;s HTTP handling, and a third-party API call on one timeline with no effort beyond starting the SDK.</p>
+<p>And because SigNoz is OpenTelemetry-native, getting there required nothing proprietary — one exporter URL. If I ever want to point the same app somewhere else, it&#39;s a one-line change. That&#39;s the right kind of dependency.</p>
+<h2>What I&#39;d tell you if you&#39;re trying this</h2>
+<ol>
+<li><strong>Create the SigNoz account before debugging &quot;broken&quot; OTLP ports.</strong> The collector&#39;s receivers don&#39;t start until an org exists. (Pitfall #1 will get you otherwise.)</li>
+<li><strong>Filter dev-server noise</strong> with <code>ignoreIncomingRequestHook</code>, or your traces are unreadable.</li>
+<li><strong><code>recordException</code> is not optional</strong> if you want the Exceptions view to mean anything. Span status alone won&#39;t do it.</li>
+<li>Windows works fine via the Docker Compose files, even though the shiny new installer says otherwise.</li>
+</ol>
+<p>The whole demo app is a handful of files — an <code>instrumentation.mjs</code>, four routes, and a docker-compose you didn&#39;t have to write. For a free, self-hosted stack, the distance between &quot;nothing&quot; and &quot;I can see every request my app makes&quot; turned out to be about an afternoon — most of which was me learning the two pitfalls above so you don&#39;t have to.</p>
+<h2>Links</h2>
+<ul>
+<li><strong>Demo code</strong> (the app, all four routes, and the instrumentation file): <a href="https://github.com/devtofunmi/otel-playground">github.com/devtofunmi/otel-playground</a></li>
+<li><strong>SigNoz self-hosting docs</strong>: <a href="https://signoz.io/docs/install/self-host/">signoz.io/docs/install/self-host</a></li>
+<li><strong>OpenTelemetry JS getting started</strong>: <a href="https://opentelemetry.io/docs/languages/js/">opentelemetry.io/docs/languages/js</a></li>
+<li>Written for the <a href="https://www.wemakedevs.org/hackathons/signoz">Agents of SigNoz hackathon</a> early-blog challenge.</li>
+</ul>
+<p><em>Transparency note: I used an AI assistant (Claude) to help draft and edit this post. Every install step, error message, trace, and screenshot is from my own machine — including the hours those pitfalls cost me.</em></p>
+<footer>
+Written for the <a href="https://www.wemakedevs.org/hackathons/signoz">Agents of SigNoz</a> hackathon's early-blog challenge.
+The full demo app — four routes, one instrumentation file — is on
+<a href="https://github.com/devtofunmi/otel-playground">GitHub</a>.
+</footer>
+</main>
+</body>
+</html>
