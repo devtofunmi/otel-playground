@@ -16,105 +16,9 @@ What I needed was a way to follow the entire request — through my handler, the
 
 This post is what actually happened — including the parts where things didn't work, because those turned out to be the most instructive bits.
 
-## The setup
+## The bug, revisited — what tracing could and couldn't see
 
-- Windows 11, Docker Desktop (WSL2 backend)
-- A minimal [TanStack Start](https://tanstack.com/start) app (React + file-based routing with server routes), Node 24
-- SigNoz v0.99.0, self-hosted with Docker Compose
-
-The demo app has four routes, each designed to produce a different kind of telemetry:
-
-- `/slow` — a deliberately multi-step request: two fake I/O waits wrapped in manual spans, plus a real outbound call to the GitHub API
-- `/bug` — a faithful reproduction of my opaque 500
-- `/fixed` — the same logic as `/bug`, done correctly
-- `/crash` — a failure that is *properly* instrumented (this distinction matters, stay tuned)
-
-## Self-hosting SigNoz (the Windows detour)
-
-SigNoz's current docs push a new installer called Foundry — which plainly states that **Windows is not officially supported**. The older Docker Compose files still ship in the repo though, and the last compose-based release is the *current* release, so on Windows this works fine:
-
-```bash
-git clone --depth 1 --filter=blob:none --sparse https://github.com/SigNoz/signoz.git
-cd signoz
-git sparse-checkout set deploy
-git checkout v0.99.0
-cd deploy/docker
-docker compose up -d
-```
-
-First run pulls a few gigabytes (ClickHouse, ZooKeeper, the SigNoz server, and the OTel collector), then the stack boots in order: ClickHouse → schema migrator → SigNoz server → collector. A few minutes later the UI is up at `http://localhost:8080`.
-
-One honest note from the logs: the server warns loudly if `SIGNOZ_JWT_SECRET` isn't set. Fine for a laptop demo, but set it if you deploy this anywhere real.
-
-### Pitfall #1: the OTLP ports are dead until you create an account
-
-This one cost me actual debugging time, so I'm writing it down for the next person.
-
-After the stack came up, the collector logged `Everything is ready. Begin running and processing data.` — and yet nothing could connect to the OTLP endpoints on ports 4317/4318. Connection refused, even container-to-container. The ports were mapped, the config said `0.0.0.0:4318`, the collector claimed to be alive.
-
-The answer was in the *SigNoz server's* logs, not the collector's:
-
-```
-Failed to find or create agent ... cannot create agent without orgId
-```
-
-SigNoz's collector runs in **managed mode**: it fetches its live configuration from the SigNoz server over OpAMP, and it won't start its receivers until it registers. Registration requires an organization to exist — and the organization is only created **when you set up the first admin account in the UI.**
-
-So the fix for "my OTLP ports won't open" was: open `localhost:8080`, create the login. Thirty seconds later the collector registered and ports 4317/4318 came alive. Every span my app had sent before that moment was silently dropped.
-
-## Instrumenting a TanStack Start app
-
-The Node OpenTelemetry SDK gets preloaded into the dev server via `NODE_OPTIONS`. The whole setup is one file:
-
-```js
-// instrumentation.mjs
-import { NodeSDK } from '@opentelemetry/sdk-node'
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
-import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node'
-
-const NOISY_PATHS = [/^\/@/, /node_modules/, /\.vite/, /favicon/, /\.css/, /\.js\b/]
-
-const sdk = new NodeSDK({
-  serviceName: 'otel-playground',
-  traceExporter: new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces' }),
-  instrumentations: [
-    getNodeAutoInstrumentations({
-      '@opentelemetry/instrumentation-fs': { enabled: false },
-      '@opentelemetry/instrumentation-http': {
-        ignoreIncomingRequestHook: (request) =>
-          NOISY_PATHS.some((pattern) => pattern.test(request.url ?? '')),
-      },
-    }),
-  ],
-})
-
-sdk.start()
-```
-
-```json
-// package.json
-"dev": "cross-env NODE_OPTIONS=--import=./instrumentation.mjs vite dev --port 3001"
-```
-
-Two practical notes:
-
-- The `ignoreIncomingRequestHook` matters in dev. Vite serves a storm of module and asset requests; without the filter, your traces drown in `/@vite/client` noise.
-- Custom spans are just a few lines inside a server function:
-
-```ts
-const tracer = trace.getTracer('otel-playground')
-
-await tracer.startActiveSpan('query-database', async (span) => {
-  await simulateDbCall()
-  span.end()
-})
-```
-
-That's the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.
-
-## The bug, revisited — and pitfall #2
-
-With SigNoz receiving traces, I went straight back to the problem that started all of this: what *was* my opaque 500? In TanStack Start, this innocent-looking handler is broken:
+Once the reproduction app was sending traces, I went straight back to the problem that started all of this: what *was* my opaque 500? In TanStack Start, this innocent-looking handler is broken:
 
 ```ts
 GET: async ({ request }) => {
@@ -183,12 +87,110 @@ And because SigNoz is OpenTelemetry-native, getting there required nothing propr
 
 ## What I'd tell you if you're trying this
 
-1. **Create the SigNoz account before debugging "broken" OTLP ports.** The collector's receivers don't start until an org exists. (Pitfall #1 will get you otherwise.)
+1. **Create the SigNoz account before debugging "broken" OTLP ports.** The collector's receivers don't start until an org exists.
 2. **Filter dev-server noise** with `ignoreIncomingRequestHook`, or your traces are unreadable.
 3. **`recordException` is not optional** if you want the Exceptions view to mean anything. Span status alone won't do it.
 4. Windows works fine via the Docker Compose files, even though the shiny new installer says otherwise.
 
-The whole demo app is a handful of files — an `instrumentation.mjs`, four routes, and a docker-compose you didn't have to write. For a free, self-hosted stack, the distance between "nothing" and "I can see every request my app makes" turned out to be about an afternoon — most of which was me learning the two pitfalls above so you don't have to.
+The whole demo app is a handful of files — an `instrumentation.mjs`, four routes, and a docker-compose you didn't have to write. For a free, self-hosted stack, the distance between "nothing" and "I can see every request my app makes" turned out to be about an afternoon — most of which was me learning these pitfalls so you don't have to.
+
+Those are the lessons I would carry into the next project. If you want to reproduce the experiment yourself, here is the exact setup that produced them.
+
+## The setup
+
+- Windows 11, Docker Desktop (WSL2 backend)
+- A minimal [TanStack Start](https://tanstack.com/start) app (React + file-based routing with server routes), Node 24
+- SigNoz v0.99.0, self-hosted with Docker Compose
+
+The demo app has four routes, each designed to produce a different kind of telemetry:
+
+- `/slow` — a deliberately multi-step request: two fake I/O waits wrapped in manual spans, plus a real outbound call to the GitHub API
+- `/bug` — a faithful reproduction of my opaque 500
+- `/fixed` — the same logic as `/bug`, done correctly
+- `/crash` — a failure that is *properly* instrumented
+
+## Self-hosting SigNoz (the Windows detour)
+
+SigNoz's current docs push a new installer called Foundry — which plainly states that **Windows is not officially supported**. The older Docker Compose files still ship in the repo though, and the last compose-based release is the *current* release, so on Windows this works fine:
+
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/SigNoz/signoz.git
+cd signoz
+git sparse-checkout set deploy
+git checkout v0.99.0
+cd deploy/docker
+docker compose up -d
+```
+
+First run pulls a few gigabytes (ClickHouse, ZooKeeper, the SigNoz server, and the OTel collector), then the stack boots in order: ClickHouse → schema migrator → SigNoz server → collector. A few minutes later the UI is up at `http://localhost:8080`.
+
+One honest note from the logs: the server warns loudly if `SIGNOZ_JWT_SECRET` isn't set. Fine for a laptop demo, but set it if you deploy this anywhere real.
+
+### Setup pitfall: the OTLP ports are dead until you create an account
+
+This one cost me actual debugging time, so I'm writing it down for the next person.
+
+After the stack came up, the collector logged `Everything is ready. Begin running and processing data.` — and yet nothing could connect to the OTLP endpoints on ports 4317/4318. Connection refused, even container-to-container. The ports were mapped, the config said `0.0.0.0:4318`, the collector claimed to be alive.
+
+The answer was in the *SigNoz server's* logs, not the collector's:
+
+```
+Failed to find or create agent ... cannot create agent without orgId
+```
+
+SigNoz's collector runs in **managed mode**: it fetches its live configuration from the SigNoz server over OpAMP, and it won't start its receivers until it registers. Registration requires an organization to exist — and the organization is only created **when you set up the first admin account in the UI.**
+
+So the fix for "my OTLP ports won't open" was: open `localhost:8080`, create the login. Thirty seconds later the collector registered and ports 4317/4318 came alive. Every span my app had sent before that moment was silently dropped.
+
+## Instrumenting a TanStack Start app
+
+With SigNoz running, the last step is connecting the application to it. The Node OpenTelemetry SDK gets preloaded into the dev server via `NODE_OPTIONS`. The whole setup is one file:
+
+```js
+// instrumentation.mjs
+import { NodeSDK } from '@opentelemetry/sdk-node'
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
+import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node'
+
+const NOISY_PATHS = [/^\/@/, /node_modules/, /\.vite/, /favicon/, /\.css/, /\.js\b/]
+
+const sdk = new NodeSDK({
+  serviceName: 'otel-playground',
+  traceExporter: new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces' }),
+  instrumentations: [
+    getNodeAutoInstrumentations({
+      '@opentelemetry/instrumentation-fs': { enabled: false },
+      '@opentelemetry/instrumentation-http': {
+        ignoreIncomingRequestHook: (request) =>
+          NOISY_PATHS.some((pattern) => pattern.test(request.url ?? '')),
+      },
+    }),
+  ],
+})
+
+sdk.start()
+```
+
+```json
+// package.json
+"dev": "cross-env NODE_OPTIONS=--import=./instrumentation.mjs vite dev --port 3001"
+```
+
+Two practical notes:
+
+- The `ignoreIncomingRequestHook` matters in dev. Vite serves a storm of module and asset requests; without the filter, your traces drown in `/@vite/client` noise.
+- Custom spans are just a few lines inside a server function:
+
+```ts
+const tracer = trace.getTracer('otel-playground')
+
+await tracer.startActiveSpan('query-database', async (span) => {
+  await simulateDbCall()
+  span.end()
+})
+```
+
+That's the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.
 
 ## Links
 
