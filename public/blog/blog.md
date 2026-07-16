@@ -110,31 +110,9 @@ await tracer.startActiveSpan('query-database', async (span) => {
 
 That's the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.
 
-## First payoff: SigNoz knew my error rate before I told it anything
-
-A few minutes of clicking around the demo app, and the Services page already had opinions:
-
-![Services overview with error rate](./blog-assets/01-services-overview.png)
-
-P99 latency, throughput, and an **error rate** — computed entirely from auto-instrumented spans. I never wrote a line of error-handling or metrics code. The 500s from `/bug` were just *there*, as a percentage, on a chart.
-
-![Service detail charts](./blog-assets/02-service-detail.png)
-
-The service detail page also has a Key Operations table that ranks every span by latency — including my hand-written `query-database` and `load-user-session` spans, sitting alongside the auto-captured HTTP and TLS spans, with P50/P95/P99 for each. Zero dashboard configuration.
-
-## Second payoff: the trace waterfall
-
-Opening a single `/slow` request shows the anatomy of the whole 3.56 seconds:
-
-![Trace waterfall for the slow route](./blog-assets/03-slow-trace-waterfall.png)
-
-The GET request contains `load-user-session` (120ms), then `query-database` (340ms), then the TCP + TLS handshake and the outbound GitHub API call. Every "why is this page slow?" conversation I've ever had would have been shorter with this view.
-
-A detail I didn't expect: each trace contained **two** GET server spans. Vite's dev mode runs application code in a worker process behind a small internal proxy — and OpenTelemetry's context propagation stitched the proxy process and the worker process into a single coherent trace, automatically, across process boundaries. That's the machinery working exactly as designed, visible on a laptop.
-
 ## The bug, revisited — and pitfall #2
 
-So what *was* my opaque 500? In TanStack Start, this innocent-looking handler is broken:
+With SigNoz receiving traces, I went straight back to the problem that started all of this: what *was* my opaque 500? In TanStack Start, this innocent-looking handler is broken:
 
 ```ts
 GET: async ({ request }) => {
@@ -170,6 +148,28 @@ And *this* one shows up in the Exceptions tab, grouped by type, with a count and
 ![Exceptions tab showing the recorded TypeError](./blog-assets/05-exceptions.png)
 
 Same status code as `/bug`. Completely different visibility. That contrast — an invisible failure next to an instrumented one, in the same service, on the same screen — is the clearest argument for tracing I've come across.
+
+## What else SigNoz showed me
+
+Once I understood the original bug, I explored what the same instrumentation revealed across the rest of the app. A few minutes of clicking around, and the Services page already had opinions:
+
+![Services overview with error rate](./blog-assets/01-services-overview.png)
+
+P99 latency, throughput, and an **error rate** — computed entirely from auto-instrumented spans. I never wrote separate metrics code. The 500s from `/bug` were already there as a percentage on a chart, which made the service-level impact of the failure visible before I opened an individual trace.
+
+![Service detail charts](./blog-assets/02-service-detail.png)
+
+The service detail page also has a Key Operations table that ranks every span by latency — including my hand-written `query-database` and `load-user-session` spans, sitting alongside the auto-captured HTTP and TLS spans, with P50/P95/P99 for each. Zero dashboard configuration.
+
+### Following a slow request
+
+Opening a single `/slow` request shows the anatomy of the whole 3.56 seconds:
+
+![Trace waterfall for the slow route](./blog-assets/03-slow-trace-waterfall.png)
+
+The GET request contains `load-user-session` (120ms), then `query-database` (340ms), then the TCP + TLS handshake and the outbound GitHub API call. Every "why is this page slow?" conversation I've ever had would have been shorter with this view.
+
+A detail I didn't expect: each trace contained **two** GET server spans. Vite's dev mode runs application code in a worker process behind a small internal proxy — and OpenTelemetry's context propagation stitched the proxy process and the worker process into a single coherent trace, automatically, across process boundaries. That's the machinery working exactly as designed, visible on a laptop.
 
 ## The feature I like most
 
