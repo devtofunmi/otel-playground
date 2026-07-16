@@ -39,81 +39,8 @@ footer a{color:#0b62d6}
 <p>I eventually found the cause (more on that later — it&#39;s a genuinely sneaky one), but the experience exposed a bigger problem: I could only see what happened inside my handler. Once the request left my code and passed back through the framework, I was blind. <strong>If an error can happen outside my own code, <code>console.log</code> will never be enough.</strong></p>
 <p>What I needed was a way to follow the entire request — through my handler, the framework, and every operation in between — and see exactly where it failed. That is what distributed tracing is built for. To try it properly, I chose SigNoz: an open-source, OpenTelemetry-native observability platform I could self-host for free. Then I built a tiny reproduction app, instrumented it, and pointed it at my local SigNoz instance.</p>
 <p>This post is what actually happened — including the parts where things didn&#39;t work, because those turned out to be the most instructive bits.</p>
-<h2>The setup</h2>
-<ul>
-<li>Windows 11, Docker Desktop (WSL2 backend)</li>
-<li>A minimal <a href="https://tanstack.com/start">TanStack Start</a> app (React + file-based routing with server routes), Node 24</li>
-<li>SigNoz v0.99.0, self-hosted with Docker Compose</li>
-</ul>
-<p>The demo app has four routes, each designed to produce a different kind of telemetry:</p>
-<ul>
-<li><code>/slow</code> — a deliberately multi-step request: two fake I/O waits wrapped in manual spans, plus a real outbound call to the GitHub API</li>
-<li><code>/bug</code> — a faithful reproduction of my opaque 500</li>
-<li><code>/fixed</code> — the same logic as <code>/bug</code>, done correctly</li>
-<li><code>/crash</code> — a failure that is <em>properly</em> instrumented (this distinction matters, stay tuned)</li>
-</ul>
-<h2>Self-hosting SigNoz (the Windows detour)</h2>
-<p>SigNoz&#39;s current docs push a new installer called Foundry — which plainly states that <strong>Windows is not officially supported</strong>. The older Docker Compose files still ship in the repo though, and the last compose-based release is the <em>current</em> release, so on Windows this works fine:</p>
-<pre><code class="language-bash">git clone --depth 1 --filter=blob:none --sparse https://github.com/SigNoz/signoz.git
-cd signoz
-git sparse-checkout set deploy
-git checkout v0.99.0
-cd deploy/docker
-docker compose up -d
-</code></pre>
-<p>First run pulls a few gigabytes (ClickHouse, ZooKeeper, the SigNoz server, and the OTel collector), then the stack boots in order: ClickHouse → schema migrator → SigNoz server → collector. A few minutes later the UI is up at <code>http://localhost:8080</code>.</p>
-<p>One honest note from the logs: the server warns loudly if <code>SIGNOZ_JWT_SECRET</code> isn&#39;t set. Fine for a laptop demo, but set it if you deploy this anywhere real.</p>
-<h3>Pitfall #1: the OTLP ports are dead until you create an account</h3>
-<p>This one cost me actual debugging time, so I&#39;m writing it down for the next person.</p>
-<p>After the stack came up, the collector logged <code>Everything is ready. Begin running and processing data.</code> — and yet nothing could connect to the OTLP endpoints on ports 4317/4318. Connection refused, even container-to-container. The ports were mapped, the config said <code>0.0.0.0:4318</code>, the collector claimed to be alive.</p>
-<p>The answer was in the <em>SigNoz server&#39;s</em> logs, not the collector&#39;s:</p>
-<pre><code>Failed to find or create agent ... cannot create agent without orgId
-</code></pre>
-<p>SigNoz&#39;s collector runs in <strong>managed mode</strong>: it fetches its live configuration from the SigNoz server over OpAMP, and it won&#39;t start its receivers until it registers. Registration requires an organization to exist — and the organization is only created <strong>when you set up the first admin account in the UI.</strong></p>
-<p>So the fix for &quot;my OTLP ports won&#39;t open&quot; was: open <code>localhost:8080</code>, create the login. Thirty seconds later the collector registered and ports 4317/4318 came alive. Every span my app had sent before that moment was silently dropped.</p>
-<h2>Instrumenting a TanStack Start app</h2>
-<p>The Node OpenTelemetry SDK gets preloaded into the dev server via <code>NODE_OPTIONS</code>. The whole setup is one file:</p>
-<pre><code class="language-js">// instrumentation.mjs
-import { NodeSDK } from &#39;@opentelemetry/sdk-node&#39;
-import { OTLPTraceExporter } from &#39;@opentelemetry/exporter-trace-otlp-http&#39;
-import { getNodeAutoInstrumentations } from &#39;@opentelemetry/auto-instrumentations-node&#39;
-
-const NOISY_PATHS = [/^\/@/, /node_modules/, /\.vite/, /favicon/, /\.css/, /\.js\b/]
-
-const sdk = new NodeSDK({
-  serviceName: &#39;otel-playground&#39;,
-  traceExporter: new OTLPTraceExporter({ url: &#39;http://localhost:4318/v1/traces&#39; }),
-  instrumentations: [
-    getNodeAutoInstrumentations({
-      &#39;@opentelemetry/instrumentation-fs&#39;: { enabled: false },
-      &#39;@opentelemetry/instrumentation-http&#39;: {
-        ignoreIncomingRequestHook: (request) =&gt;
-          NOISY_PATHS.some((pattern) =&gt; pattern.test(request.url ?? &#39;&#39;)),
-      },
-    }),
-  ],
-})
-
-sdk.start()
-</code></pre>
-<pre><code class="language-json">// package.json
-&quot;dev&quot;: &quot;cross-env NODE_OPTIONS=--import=./instrumentation.mjs vite dev --port 3001&quot;
-</code></pre>
-<p>Two practical notes:</p>
-<ul>
-<li>The <code>ignoreIncomingRequestHook</code> matters in dev. Vite serves a storm of module and asset requests; without the filter, your traces drown in <code>/@vite/client</code> noise.</li>
-<li>Custom spans are just a few lines inside a server function:</li>
-</ul>
-<pre><code class="language-ts">const tracer = trace.getTracer(&#39;otel-playground&#39;)
-
-await tracer.startActiveSpan(&#39;query-database&#39;, async (span) =&gt; {
-  await simulateDbCall()
-  span.end()
-})
-</code></pre>
-<p>That&#39;s the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.</p>
-<h2>The bug, revisited — and pitfall #2</h2>
-<p>With SigNoz receiving traces, I went straight back to the problem that started all of this: what <em>was</em> my opaque 500? In TanStack Start, this innocent-looking handler is broken:</p>
+<h2>The bug, revisited — what tracing could and couldn&#39;t see</h2>
+<p>Once the reproduction app was sending traces, I went straight back to the problem that started all of this: what <em>was</em> my opaque 500? In TanStack Start, this innocent-looking handler is broken:</p>
 <pre><code class="language-ts">GET: async ({ request }) =&gt; {
   setCookie(&#39;demo_session&#39;, crypto.randomUUID(), { httpOnly: true, path: &#39;/&#39; })
   return Response.redirect(new URL(&#39;/&#39;, new URL(request.url).origin), 302)
@@ -153,12 +80,86 @@ await tracer.startActiveSpan(&#39;query-database&#39;, async (span) =&gt; {
 <p>And because SigNoz is OpenTelemetry-native, getting there required nothing proprietary — one exporter URL. If I ever want to point the same app somewhere else, it&#39;s a one-line change. That&#39;s the right kind of dependency.</p>
 <h2>What I&#39;d tell you if you&#39;re trying this</h2>
 <ol>
-<li><strong>Create the SigNoz account before debugging &quot;broken&quot; OTLP ports.</strong> The collector&#39;s receivers don&#39;t start until an org exists. (Pitfall #1 will get you otherwise.)</li>
+<li><strong>Create the SigNoz account before debugging &quot;broken&quot; OTLP ports.</strong> The collector&#39;s receivers don&#39;t start until an org exists.</li>
 <li><strong>Filter dev-server noise</strong> with <code>ignoreIncomingRequestHook</code>, or your traces are unreadable.</li>
 <li><strong><code>recordException</code> is not optional</strong> if you want the Exceptions view to mean anything. Span status alone won&#39;t do it.</li>
 <li>Windows works fine via the Docker Compose files, even though the shiny new installer says otherwise.</li>
 </ol>
-<p>The whole demo app is a handful of files — an <code>instrumentation.mjs</code>, four routes, and a docker-compose you didn&#39;t have to write. For a free, self-hosted stack, the distance between &quot;nothing&quot; and &quot;I can see every request my app makes&quot; turned out to be about an afternoon — most of which was me learning the two pitfalls above so you don&#39;t have to.</p>
+<p>The whole demo app is a handful of files — an <code>instrumentation.mjs</code>, four routes, and a docker-compose you didn&#39;t have to write. For a free, self-hosted stack, the distance between &quot;nothing&quot; and &quot;I can see every request my app makes&quot; turned out to be about an afternoon — most of which was me learning these pitfalls so you don&#39;t have to.</p>
+<p>Those are the lessons I would carry into the next project. If you want to reproduce the experiment yourself, here is the exact setup that produced them.</p>
+<h2>The setup</h2>
+<ul>
+<li>Windows 11, Docker Desktop (WSL2 backend)</li>
+<li>A minimal <a href="https://tanstack.com/start">TanStack Start</a> app (React + file-based routing with server routes), Node 24</li>
+<li>SigNoz v0.99.0, self-hosted with Docker Compose</li>
+</ul>
+<p>The demo app has four routes, each designed to produce a different kind of telemetry:</p>
+<ul>
+<li><code>/slow</code> — a deliberately multi-step request: two fake I/O waits wrapped in manual spans, plus a real outbound call to the GitHub API</li>
+<li><code>/bug</code> — a faithful reproduction of my opaque 500</li>
+<li><code>/fixed</code> — the same logic as <code>/bug</code>, done correctly</li>
+<li><code>/crash</code> — a failure that is <em>properly</em> instrumented</li>
+</ul>
+<h2>Self-hosting SigNoz (the Windows detour)</h2>
+<p>SigNoz&#39;s current docs push a new installer called Foundry — which plainly states that <strong>Windows is not officially supported</strong>. The older Docker Compose files still ship in the repo though, and the last compose-based release is the <em>current</em> release, so on Windows this works fine:</p>
+<pre><code class="language-bash">git clone --depth 1 --filter=blob:none --sparse https://github.com/SigNoz/signoz.git
+cd signoz
+git sparse-checkout set deploy
+git checkout v0.99.0
+cd deploy/docker
+docker compose up -d
+</code></pre>
+<p>First run pulls a few gigabytes (ClickHouse, ZooKeeper, the SigNoz server, and the OTel collector), then the stack boots in order: ClickHouse → schema migrator → SigNoz server → collector. A few minutes later the UI is up at <code>http://localhost:8080</code>.</p>
+<p>One honest note from the logs: the server warns loudly if <code>SIGNOZ_JWT_SECRET</code> isn&#39;t set. Fine for a laptop demo, but set it if you deploy this anywhere real.</p>
+<h3>Setup pitfall: the OTLP ports are dead until you create an account</h3>
+<p>This one cost me actual debugging time, so I&#39;m writing it down for the next person.</p>
+<p>After the stack came up, the collector logged <code>Everything is ready. Begin running and processing data.</code> — and yet nothing could connect to the OTLP endpoints on ports 4317/4318. Connection refused, even container-to-container. The ports were mapped, the config said <code>0.0.0.0:4318</code>, the collector claimed to be alive.</p>
+<p>The answer was in the <em>SigNoz server&#39;s</em> logs, not the collector&#39;s:</p>
+<pre><code>Failed to find or create agent ... cannot create agent without orgId
+</code></pre>
+<p>SigNoz&#39;s collector runs in <strong>managed mode</strong>: it fetches its live configuration from the SigNoz server over OpAMP, and it won&#39;t start its receivers until it registers. Registration requires an organization to exist — and the organization is only created <strong>when you set up the first admin account in the UI.</strong></p>
+<p>So the fix for &quot;my OTLP ports won&#39;t open&quot; was: open <code>localhost:8080</code>, create the login. Thirty seconds later the collector registered and ports 4317/4318 came alive. Every span my app had sent before that moment was silently dropped.</p>
+<h2>Instrumenting a TanStack Start app</h2>
+<p>With SigNoz running, the last step is connecting the application to it. The Node OpenTelemetry SDK gets preloaded into the dev server via <code>NODE_OPTIONS</code>. The whole setup is one file:</p>
+<pre><code class="language-js">// instrumentation.mjs
+import { NodeSDK } from &#39;@opentelemetry/sdk-node&#39;
+import { OTLPTraceExporter } from &#39;@opentelemetry/exporter-trace-otlp-http&#39;
+import { getNodeAutoInstrumentations } from &#39;@opentelemetry/auto-instrumentations-node&#39;
+
+const NOISY_PATHS = [/^\/@/, /node_modules/, /\.vite/, /favicon/, /\.css/, /\.js\b/]
+
+const sdk = new NodeSDK({
+  serviceName: &#39;otel-playground&#39;,
+  traceExporter: new OTLPTraceExporter({ url: &#39;http://localhost:4318/v1/traces&#39; }),
+  instrumentations: [
+    getNodeAutoInstrumentations({
+      &#39;@opentelemetry/instrumentation-fs&#39;: { enabled: false },
+      &#39;@opentelemetry/instrumentation-http&#39;: {
+        ignoreIncomingRequestHook: (request) =&gt;
+          NOISY_PATHS.some((pattern) =&gt; pattern.test(request.url ?? &#39;&#39;)),
+      },
+    }),
+  ],
+})
+
+sdk.start()
+</code></pre>
+<pre><code class="language-json">// package.json
+&quot;dev&quot;: &quot;cross-env NODE_OPTIONS=--import=./instrumentation.mjs vite dev --port 3001&quot;
+</code></pre>
+<p>Two practical notes:</p>
+<ul>
+<li>The <code>ignoreIncomingRequestHook</code> matters in dev. Vite serves a storm of module and asset requests; without the filter, your traces drown in <code>/@vite/client</code> noise.</li>
+<li>Custom spans are just a few lines inside a server function:</li>
+</ul>
+<pre><code class="language-ts">const tracer = trace.getTracer(&#39;otel-playground&#39;)
+
+await tracer.startActiveSpan(&#39;query-database&#39;, async (span) =&gt; {
+  await simulateDbCall()
+  span.end()
+})
+</code></pre>
+<p>That&#39;s the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.</p>
 <h2>Links</h2>
 <ul>
 <li><strong>Demo code</strong> (the app, all four routes, and the instrumentation file): <a href="https://github.com/devtofunmi/otel-playground">github.com/devtofunmi/otel-playground</a></li>
