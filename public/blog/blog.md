@@ -10,7 +10,9 @@ That's it. That's the whole error. No stack trace in the response, nothing usefu
 
 ![The opaque 500 response in the browser](./blog-assets/06-bug-browser-response.png)
 
-I eventually found the cause (more on that later — it's a genuinely sneaky one), but the experience left a mark: **if an error can happen outside my own code, `console.log` will never be enough.** So I decided to properly try distributed tracing. SigNoz is an open-source, OpenTelemetry-native observability platform you can self-host for free, so I built a tiny reproduction app, instrumented it, and pointed it at a local SigNoz.
+I eventually found the cause (more on that later — it's a genuinely sneaky one), but the experience exposed a bigger problem: I could only see what happened inside my handler. Once the request left my code and passed back through the framework, I was blind. **If an error can happen outside my own code, `console.log` will never be enough.**
+
+What I needed was a way to follow the entire request — through my handler, the framework, and every operation in between — and see exactly where it failed. That is what distributed tracing is built for. To try it properly, I chose SigNoz: an open-source, OpenTelemetry-native observability platform I could self-host for free. Then I built a tiny reproduction app, instrumented it, and pointed it at my local SigNoz instance.
 
 This post is what actually happened — including the parts where things didn't work, because those turned out to be the most instructive bits.
 
