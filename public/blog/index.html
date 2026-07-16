@@ -36,7 +36,8 @@ footer a{color:#0b62d6}
 </code></pre>
 <p>That&#39;s it. That&#39;s the whole error. No stack trace in the response, nothing useful in the handler — my own <code>try/catch</code> never even fired. The browser got a 500, my code swore it did nothing wrong, and I spent longer than I&#39;d like to admit staring at both.</p>
 <p><img src="/blog/blog-assets/06-bug-browser-response.png" alt="The opaque 500 response in the browser"></p>
-<p>I eventually found the cause (more on that later — it&#39;s a genuinely sneaky one), but the experience left a mark: <strong>if an error can happen outside my own code, <code>console.log</code> will never be enough.</strong> So I decided to properly try distributed tracing. SigNoz is an open-source, OpenTelemetry-native observability platform you can self-host for free, so I built a tiny reproduction app, instrumented it, and pointed it at a local SigNoz.</p>
+<p>I eventually found the cause (more on that later — it&#39;s a genuinely sneaky one), but the experience exposed a bigger problem: I could only see what happened inside my handler. Once the request left my code and passed back through the framework, I was blind. <strong>If an error can happen outside my own code, <code>console.log</code> will never be enough.</strong></p>
+<p>What I needed was a way to follow the entire request — through my handler, the framework, and every operation in between — and see exactly where it failed. That is what distributed tracing is built for. To try it properly, I chose SigNoz: an open-source, OpenTelemetry-native observability platform I could self-host for free. Then I built a tiny reproduction app, instrumented it, and pointed it at my local SigNoz instance.</p>
 <p>This post is what actually happened — including the parts where things didn&#39;t work, because those turned out to be the most instructive bits.</p>
 <h2>The setup</h2>
 <ul>
