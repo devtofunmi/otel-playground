@@ -111,19 +111,8 @@ await tracer.startActiveSpan(&#39;query-database&#39;, async (span) =&gt; {
 })
 </code></pre>
 <p>That&#39;s the entire integration. No agent daemon, no vendor SDK — the OTLP endpoint is the only SigNoz-specific thing in the app, which means none of this is lock-in.</p>
-<h2>First payoff: SigNoz knew my error rate before I told it anything</h2>
-<p>A few minutes of clicking around the demo app, and the Services page already had opinions:</p>
-<p><img src="/blog/blog-assets/01-services-overview.png" alt="Services overview with error rate"></p>
-<p>P99 latency, throughput, and an <strong>error rate</strong> — computed entirely from auto-instrumented spans. I never wrote a line of error-handling or metrics code. The 500s from <code>/bug</code> were just <em>there</em>, as a percentage, on a chart.</p>
-<p><img src="/blog/blog-assets/02-service-detail.png" alt="Service detail charts"></p>
-<p>The service detail page also has a Key Operations table that ranks every span by latency — including my hand-written <code>query-database</code> and <code>load-user-session</code> spans, sitting alongside the auto-captured HTTP and TLS spans, with P50/P95/P99 for each. Zero dashboard configuration.</p>
-<h2>Second payoff: the trace waterfall</h2>
-<p>Opening a single <code>/slow</code> request shows the anatomy of the whole 3.56 seconds:</p>
-<p><img src="/blog/blog-assets/03-slow-trace-waterfall.png" alt="Trace waterfall for the slow route"></p>
-<p>The GET request contains <code>load-user-session</code> (120ms), then <code>query-database</code> (340ms), then the TCP + TLS handshake and the outbound GitHub API call. Every &quot;why is this page slow?&quot; conversation I&#39;ve ever had would have been shorter with this view.</p>
-<p>A detail I didn&#39;t expect: each trace contained <strong>two</strong> GET server spans. Vite&#39;s dev mode runs application code in a worker process behind a small internal proxy — and OpenTelemetry&#39;s context propagation stitched the proxy process and the worker process into a single coherent trace, automatically, across process boundaries. That&#39;s the machinery working exactly as designed, visible on a laptop.</p>
 <h2>The bug, revisited — and pitfall #2</h2>
-<p>So what <em>was</em> my opaque 500? In TanStack Start, this innocent-looking handler is broken:</p>
+<p>With SigNoz receiving traces, I went straight back to the problem that started all of this: what <em>was</em> my opaque 500? In TanStack Start, this innocent-looking handler is broken:</p>
 <pre><code class="language-ts">GET: async ({ request }) =&gt; {
   setCookie(&#39;demo_session&#39;, crypto.randomUUID(), { httpOnly: true, path: &#39;/&#39; })
   return Response.redirect(new URL(&#39;/&#39;, new URL(request.url).origin), 302)
@@ -146,6 +135,17 @@ await tracer.startActiveSpan(&#39;query-database&#39;, async (span) =&gt; {
 <p>And <em>this</em> one shows up in the Exceptions tab, grouped by type, with a count and timeline:</p>
 <p><img src="/blog/blog-assets/05-exceptions.png" alt="Exceptions tab showing the recorded TypeError"></p>
 <p>Same status code as <code>/bug</code>. Completely different visibility. That contrast — an invisible failure next to an instrumented one, in the same service, on the same screen — is the clearest argument for tracing I&#39;ve come across.</p>
+<h2>What else SigNoz showed me</h2>
+<p>Once I understood the original bug, I explored what the same instrumentation revealed across the rest of the app. A few minutes of clicking around, and the Services page already had opinions:</p>
+<p><img src="/blog/blog-assets/01-services-overview.png" alt="Services overview with error rate"></p>
+<p>P99 latency, throughput, and an <strong>error rate</strong> — computed entirely from auto-instrumented spans. I never wrote separate metrics code. The 500s from <code>/bug</code> were already there as a percentage on a chart, which made the service-level impact of the failure visible before I opened an individual trace.</p>
+<p><img src="/blog/blog-assets/02-service-detail.png" alt="Service detail charts"></p>
+<p>The service detail page also has a Key Operations table that ranks every span by latency — including my hand-written <code>query-database</code> and <code>load-user-session</code> spans, sitting alongside the auto-captured HTTP and TLS spans, with P50/P95/P99 for each. Zero dashboard configuration.</p>
+<h3>Following a slow request</h3>
+<p>Opening a single <code>/slow</code> request shows the anatomy of the whole 3.56 seconds:</p>
+<p><img src="/blog/blog-assets/03-slow-trace-waterfall.png" alt="Trace waterfall for the slow route"></p>
+<p>The GET request contains <code>load-user-session</code> (120ms), then <code>query-database</code> (340ms), then the TCP + TLS handshake and the outbound GitHub API call. Every &quot;why is this page slow?&quot; conversation I&#39;ve ever had would have been shorter with this view.</p>
+<p>A detail I didn&#39;t expect: each trace contained <strong>two</strong> GET server spans. Vite&#39;s dev mode runs application code in a worker process behind a small internal proxy — and OpenTelemetry&#39;s context propagation stitched the proxy process and the worker process into a single coherent trace, automatically, across process boundaries. That&#39;s the machinery working exactly as designed, visible on a laptop.</p>
 <h2>The feature I like most</h2>
 <p>After a few hours of poking at dashboards, alerts, logs, and explorers, the feature I keep coming back to is the <strong>trace detail view</strong> — the flamegraph plus span waterfall.</p>
 <p>Everything else in SigNoz is aggregate: charts, percentiles, rates. All useful, all things other tools also do. But the trace view answers the question aggregates can&#39;t: <em>what happened to this one request?</em> It turned my invisible framework bug into a red span with a timestamp and a duration. It showed me my dev server was secretly two processes. It put my hand-written spans, the framework&#39;s HTTP handling, and a third-party API call on one timeline with no effort beyond starting the SDK.</p>
